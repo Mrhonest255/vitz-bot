@@ -1,0 +1,54 @@
+# Dependencies
+node_modules/
+
+# Environment files
+.env
+.env.local
+.env.*.local
+
+# Session data
+sessions/
+
+# Temporary files
+temp/
+output/
+
+# Logs
+logs/
+*.log
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Build
+dist/
+build/
+
+# Coverage
+coverage/
+
+# Misc
+*.bak
+*.tmp
+# Data files (may contain user info)
+data/
+
+# Test files
+test-*.js
+test_*.wav
+*.mp4
+*.png
+resend-video.js
+
+# Deploy artifacts
+vif-deploy.zip
+
+# TTS logs
+tts_*.log
