@@ -1,6 +1,7 @@
 import axios from 'axios';
 import fs from 'fs/promises';
 import path from 'path';
+import { spawn } from 'child_process';
 import config from '../../config/index.js';
 import { createModuleLogger } from '../../utils/logger.js';
 import { retry } from '../../utils/helpers.js';
@@ -11,14 +12,32 @@ const logger = createModuleLogger('GoogleTTS');
 // TTS CONFIGURATION
 // ============================================================
 // TTS_PROVIDER options:
-//   'piper'  - Self-hosted Piper TTS (100% FREE, no API costs!)
-//   'gemini' - Google Gemini TTS (paid, but high quality)
-//   'auto'   - Try Piper first, fallback to Gemini if fails
+//   'edge'   - Microsoft Edge TTS (FREE, high quality!) - RECOMMENDED
+//   'piper'  - Self-hosted Piper TTS (FREE, requires server)
+//   'gemini' - Google Gemini TTS (has quota limits)
+//   'auto'   - Try Edge first, fallback to Gemini
 // ============================================================
-const TTS_PROVIDER = process.env.TTS_PROVIDER || 'piper';
+const TTS_PROVIDER = process.env.TTS_PROVIDER || 'edge';
 
 // Local Piper TTS API URL
 const PIPER_TTS_URL = process.env.PIPER_TTS_URL || 'http://localhost:3004';
+
+// Edge TTS Voice mappings
+const EDGE_VOICES = {
+  // English voices
+  'en': 'en-US-AriaNeural',        // Female, natural
+  'en-male': 'en-US-GuyNeural',    // Male, professional
+  // Swahili voices
+  'sw': 'sw-KE-ZuriNeural',        // Female Swahili (Kenya)
+  'sw-male': 'sw-KE-RafikiNeural', // Male Swahili (Kenya)
+  // Other languages
+  'ar': 'ar-EG-SalmaNeural',
+  'fr': 'fr-FR-DeniseNeural',
+  'es': 'es-ES-ElviraNeural',
+  'pt': 'pt-BR-FranciscaNeural',
+  'hi': 'hi-IN-SwaraNeural',
+  'zh': 'zh-CN-XiaoxiaoNeural',
+};
 
 /**
  * Create WAV header for raw PCM audio data
@@ -105,6 +124,79 @@ const generateVoiceoverPiper = async (text, options = {}) => {
 };
 
 // ============================================================
+// EDGE TTS - Microsoft Edge TTS (FREE, HIGH QUALITY!)
+// ============================================================
+
+/**
+ * Generate voiceover using Microsoft Edge TTS
+ * FREE, no API key needed, high quality voices
+ * @param {string} text - Text to convert to speech
+ * @param {object} options - TTS options
+ * @returns {Promise<{buffer: Buffer, mimeType: string}>}
+ */
+const generateVoiceoverEdge = async (text, options = {}) => {
+  const { language = 'en' } = options;
+  
+  // Select voice based on language
+  let voice = EDGE_VOICES[language] || EDGE_VOICES['en'];
+  if (language === 'sw' || language.startsWith('sw')) {
+    voice = EDGE_VOICES['sw'];
+  }
+  
+  logger.info('Generating voiceover with Edge TTS', {
+    textLength: text.length,
+    language,
+    voice
+  });
+  
+  // Create temp file for output
+  const tempFile = path.join(config.paths.temp, `edge_tts_${Date.now()}.mp3`);
+  await fs.mkdir(config.paths.temp, { recursive: true });
+  
+  return new Promise((resolve, reject) => {
+    // Use edge-tts CLI command
+    const edgeTts = spawn('edge-tts', [
+      '--voice', voice,
+      '--text', text,
+      '--write-media', tempFile
+    ]);
+    
+    let stderr = '';
+    edgeTts.stderr.on('data', (d) => { stderr += d.toString(); });
+    
+    edgeTts.on('close', async (code) => {
+      if (code === 0) {
+        try {
+          const audioBuffer = await fs.readFile(tempFile);
+          // Clean up temp file
+          try { await fs.unlink(tempFile); } catch (e) {}
+          
+          logger.info('Edge TTS generated successfully', { 
+            size: audioBuffer.length,
+            voice 
+          });
+          
+          resolve({
+            buffer: audioBuffer,
+            mimeType: 'audio/mpeg'
+          });
+        } catch (readError) {
+          reject(new Error(`Failed to read Edge TTS output: ${readError.message}`));
+        }
+      } else {
+        logger.error('Edge TTS failed', { code, stderr: stderr.slice(-200) });
+        reject(new Error(`Edge TTS failed with code ${code}`));
+      }
+    });
+    
+    edgeTts.on('error', (err) => {
+      logger.error('Edge TTS spawn error', { error: err.message });
+      reject(err);
+    });
+  });
+};
+
+// ============================================================
 // GOOGLE TEXT-TO-SPEECH via Gemini API
 // Using Gemini 2.0 Flash with audio output
 // ============================================================
@@ -112,9 +204,10 @@ const generateVoiceoverPiper = async (text, options = {}) => {
 /**
  * Generate voiceover audio from text
  * Provider is selected via TTS_PROVIDER env variable:
- *   - 'piper': Use self-hosted Piper (FREE!)
- *   - 'gemini': Use Gemini TTS (paid)
- *   - 'auto': Try Piper first, fallback to Gemini
+ *   - 'edge': Use Microsoft Edge TTS (FREE, recommended!)
+ *   - 'piper': Use self-hosted Piper (FREE, requires server)
+ *   - 'gemini': Use Gemini TTS (has quota limits)
+ *   - 'auto': Try Edge first, fallback to Gemini
  * @param {string} text - Text to convert to speech
  * @param {object} options - TTS options
  * @returns {Promise<{buffer: Buffer, mimeType: string}>}
@@ -122,21 +215,26 @@ const generateVoiceoverPiper = async (text, options = {}) => {
 export const generateVoiceover = async (text, options = {}) => {
   logger.info(`Using TTS provider: ${TTS_PROVIDER}`);
   
-  // PIPER ONLY - 100% Free, no fallback
+  // EDGE TTS - FREE, high quality (RECOMMENDED)
+  if (TTS_PROVIDER === 'edge') {
+    return await generateVoiceoverEdge(text, options);
+  }
+  
+  // PIPER ONLY - Free, requires self-hosted server
   if (TTS_PROVIDER === 'piper') {
     return await generateVoiceoverPiper(text, options);
   }
   
-  // GEMINI ONLY - Paid, high quality
+  // GEMINI ONLY - Has quota limits
   if (TTS_PROVIDER === 'gemini') {
     return await generateVoiceoverGemini(text, options);
   }
   
-  // AUTO MODE - Try Piper first, fallback to Gemini
+  // AUTO MODE - Try Edge first, fallback to Gemini
   try {
-    return await generateVoiceoverPiper(text, options);
+    return await generateVoiceoverEdge(text, options);
   } catch (error) {
-    logger.warn('Piper TTS failed, falling back to Gemini TTS', { 
+    logger.warn('Edge TTS failed, falling back to Gemini TTS', { 
       error: error.message 
     });
     return await generateVoiceoverGemini(text, options);

@@ -426,33 +426,59 @@ const concatenateClips = async (clipPaths, outputPath) => {
 
 /**
  * Add background music to video
+ * Handles both videos with and without existing audio
  * @param {string} videoPath - Path to video
  * @param {string} musicPath - Path to background music
  * @param {string} outputPath - Output path
  * @param {number} musicVolume - Music volume (0-1)
+ * @param {boolean} hasExistingAudio - Whether video has existing audio track
  */
-const addBackgroundMusic = async (videoPath, musicPath, outputPath, musicVolume = 0.15) => {
+const addBackgroundMusic = async (videoPath, musicPath, outputPath, musicVolume = 0.15, hasExistingAudio = true) => {
   return new Promise((resolve, reject) => {
-    const args = [
-      '-y',
-      '-i', videoPath,
-      '-i', musicPath,
-      '-filter_complex', `[1:a]volume=${musicVolume}[bg];[0:a][bg]amix=inputs=2:duration=first[out]`,
-      '-map', '0:v',
-      '-map', '[out]',
-      '-c:v', 'copy',
-      '-c:a', 'aac',
-      '-b:a', '192k',
-      '-shortest',
-      outputPath
-    ];
+    let args;
+    
+    if (hasExistingAudio) {
+      // Mix music with existing audio (voiceover)
+      args = [
+        '-y',
+        '-i', videoPath,
+        '-i', musicPath,
+        '-filter_complex', `[1:a]volume=${musicVolume},aloop=loop=-1:size=2e9[bg];[0:a][bg]amix=inputs=2:duration=first:dropout_transition=2[out]`,
+        '-map', '0:v',
+        '-map', '[out]',
+        '-c:v', 'copy',
+        '-c:a', 'aac',
+        '-b:a', '192k',
+        '-shortest',
+        outputPath
+      ];
+    } else {
+      // No existing audio - just add music as the only audio track
+      args = [
+        '-y',
+        '-i', videoPath,
+        '-i', musicPath,
+        '-filter_complex', `[1:a]volume=${musicVolume * 2.5},aloop=loop=-1:size=2e9[out]`,
+        '-map', '0:v',
+        '-map', '[out]',
+        '-c:v', 'copy',
+        '-c:a', 'aac',
+        '-b:a', '192k',
+        '-shortest',
+        outputPath
+      ];
+    }
     
     const ffmpeg = spawn('ffmpeg', args);
+    
+    let stderr = '';
+    ffmpeg.stderr.on('data', (d) => { stderr += d.toString(); });
     
     ffmpeg.on('close', (code) => {
       if (code === 0) {
         resolve(outputPath);
       } else {
+        logger.error('FFmpeg music mix failed', { code, stderr: stderr.slice(-300) });
         reject(new Error(`FFmpeg music mix failed with code ${code}`));
       }
     });
@@ -624,8 +650,11 @@ export const assembleImageVideo = async ({
         });
       }
       
+      // Check if video has existing audio (voiceover)
+      const hasVoiceover = audioPaths && audioPaths.some(p => p !== null);
+      
       const musicOutput = path.join(tempDir, 'with_music.mp4');
-      await addBackgroundMusic(finalVideoPath, bgMusicPath, musicOutput, 0.12); // 12% volume
+      await addBackgroundMusic(finalVideoPath, bgMusicPath, musicOutput, 0.12, hasVoiceover); // 12% volume
       
       // Cleanup previous file
       try {
@@ -633,7 +662,7 @@ export const assembleImageVideo = async ({
       } catch (e) {}
       
       finalVideoPath = musicOutput;
-      logger.info('Background music added successfully', { jobId });
+      logger.info('Background music added successfully', { jobId, hasVoiceover });
     } catch (musicError) {
       logger.warn('Failed to add background music, continuing without it', { 
         error: musicError.message 
