@@ -1,136 +1,308 @@
 /**
  * Free Music Service
- * Uses royalty-free music for background
- * Falls back when AI music generation fails or no API key
+ * Generates background music using FFmpeg synthetic audio
+ * Creates ambient, cinematic, or genre-specific background tracks
+ * No API keys needed - 100% local generation
  */
 
 import fs from 'fs/promises';
 import path from 'path';
-import axios from 'axios';
+import { spawn } from 'child_process';
 import config from '../../config/index.js';
 import { createModuleLogger } from '../../utils/logger.js';
 
 const logger = createModuleLogger('FreeMusic');
 
-// Free music sources (royalty-free)
-const FREE_MUSIC_SOURCES = [
-  // Pixabay Music API (free, no key needed)
-  {
-    name: 'pixabay',
-    searchUrl: 'https://pixabay.com/api/v2/music/',
-    getAudioUrl: (item) => item.audio
+// Genre configurations for synthetic music generation
+const GENRE_CONFIGS = {
+  cinematic: {
+    baseFreq: 55,      // Low bass drone
+    padFreq: 220,      // Pad frequency
+    tremolo: 0.5,      // Slow tremolo for drama
+    volume: 0.4,
+    description: 'Epic cinematic drone'
+  },
+  horror: {
+    baseFreq: 40,      // Very low, ominous
+    padFreq: 110,      // Dissonant pad
+    tremolo: 2,        // Fast tremolo for tension
+    volume: 0.35,
+    description: 'Dark horror atmosphere'
+  },
+  ambient: {
+    baseFreq: 65,      // Warm bass
+    padFreq: 330,      // High pad
+    tremolo: 0.2,      // Very slow
+    volume: 0.3,
+    description: 'Calm ambient soundscape'
+  },
+  romantic: {
+    baseFreq: 82,      // Warm mid
+    padFreq: 440,      // A4 - pleasant
+    tremolo: 0.3,
+    volume: 0.35,
+    description: 'Soft romantic ambience'
+  },
+  action: {
+    baseFreq: 50,      // Punchy bass
+    padFreq: 200,      // Mid tension
+    tremolo: 4,        // Fast pulsing
+    volume: 0.45,
+    description: 'Intense action pulse'
+  },
+  mystery: {
+    baseFreq: 60,      // Mysterious
+    padFreq: 180,      // Eerie
+    tremolo: 1,        // Medium
+    volume: 0.35,
+    description: 'Mysterious suspense'
+  },
+  happy: {
+    baseFreq: 110,     // Bright bass
+    padFreq: 440,      // Major feel
+    tremolo: 0.5,
+    volume: 0.4,
+    description: 'Upbeat happy mood'
+  },
+  sad: {
+    baseFreq: 55,      // Low and melancholic
+    padFreq: 165,      // Minor feel
+    tremolo: 0.3,
+    volume: 0.3,
+    description: 'Melancholic atmosphere'
+  },
+  documentary: {
+    baseFreq: 73,      // Neutral
+    padFreq: 293,      // D4
+    tremolo: 0.4,
+    volume: 0.35,
+    description: 'Documentary background'
+  },
+  lofi: {
+    baseFreq: 82,      // Warm
+    padFreq: 330,      // E4
+    tremolo: 0.6,
+    volume: 0.35,
+    description: 'Lofi chill vibes'
   }
-];
+};
 
-// Genre to search term mapping
-const GENRE_MAPPINGS = {
-  cinematic: ['cinematic', 'epic', 'trailer', 'dramatic'],
-  electronic: ['electronic', 'edm', 'synth', 'electro'],
-  ambient: ['ambient', 'relaxing', 'calm', 'meditation'],
-  hiphop: ['hip hop', 'beat', 'rap', 'urban'],
-  rock: ['rock', 'guitar', 'band', 'energy'],
-  pop: ['pop', 'upbeat', 'happy', 'modern'],
-  classical: ['classical', 'orchestra', 'piano', 'violin'],
-  jazz: ['jazz', 'saxophone', 'blues', 'swing'],
-  lofi: ['lofi', 'chill', 'study', 'beats'],
-  motivational: ['motivational', 'inspiring', 'uplifting', 'success']
+// Keywords to detect mood from story content
+const MOOD_KEYWORDS = {
+  horror: ['horror', 'fear', 'scary', 'dark', 'death', 'ghost', 'monster', 'nightmare', 'blood', 'kill', 'evil', 'demon', 'curse', 'haunted', 'terror', 'hofu', 'kifo', 'shetani', 'laana', 'giza'],
+  romantic: ['love', 'romance', 'heart', 'kiss', 'wedding', 'beautiful', 'together', 'forever', 'passion', 'upendo', 'moyo', 'harusi', 'mapenzi', 'mrembo'],
+  action: ['fight', 'battle', 'war', 'attack', 'explosion', 'chase', 'run', 'escape', 'danger', 'enemy', 'hero', 'vita', 'mapambano', 'hatari', 'shujaa'],
+  mystery: ['mystery', 'secret', 'hidden', 'strange', 'discover', 'clue', 'detective', 'puzzle', 'unknown', 'siri', 'fumbo', 'ajabu'],
+  happy: ['happy', 'joy', 'celebrate', 'laugh', 'fun', 'smile', 'party', 'success', 'victory', 'furaha', 'sherehe', 'ushindi', 'cheka'],
+  sad: ['sad', 'cry', 'tears', 'loss', 'goodbye', 'alone', 'lonely', 'grief', 'huzuni', 'machozi', 'kuaga', 'upweke'],
+  cinematic: ['epic', 'adventure', 'journey', 'quest', 'legend', 'story', 'tale', 'kingdom', 'empire', 'hadithi', 'safari', 'ufalme'],
+  documentary: ['history', 'documentary', 'facts', 'real', 'true', 'actual', 'happened', 'historia', 'ukweli'],
+  lofi: ['study', 'relax', 'chill', 'peaceful', 'calm', 'quiet', 'pumzika', 'tulia', 'utulivu']
 };
 
 /**
- * Get free background music
- * @param {string} prompt - Description of music
- * @param {object} options - Options
- * @returns {Promise<{path: string, duration: number, source: string}>}
+ * Detect mood/genre from story content
+ * @param {string} storyText - The story or prompt text
+ * @returns {string} Detected genre/mood
  */
-export const getFreeBgMusic = async (prompt, options = {}) => {
+export const detectMoodFromStory = (storyText) => {
+  if (!storyText) return 'cinematic';
+  
+  const text = storyText.toLowerCase();
+  const moodScores = {};
+  
+  // Count keyword matches for each mood
+  for (const [mood, keywords] of Object.entries(MOOD_KEYWORDS)) {
+    moodScores[mood] = 0;
+    for (const keyword of keywords) {
+      // Count occurrences
+      const regex = new RegExp(keyword, 'gi');
+      const matches = text.match(regex);
+      if (matches) {
+        moodScores[mood] += matches.length;
+      }
+    }
+  }
+  
+  // Find mood with highest score
+  let bestMood = 'cinematic';
+  let highestScore = 0;
+  
+  for (const [mood, score] of Object.entries(moodScores)) {
+    if (score > highestScore) {
+      highestScore = score;
+      bestMood = mood;
+    }
+  }
+  
+  logger.info('Detected mood from story', { detectedMood: bestMood, score: highestScore });
+  return bestMood;
+};
+
+/**
+ * Generate background music for video
+ * @param {object} options - Generation options
+ * @returns {Promise<{path: string, duration: number, genre: string}>}
+ */
+export const generateBackgroundMusic = async (options = {}) => {
   const {
     duration = 60,
     genre = 'cinematic',
+    storyText = '',
     outputDir = config.paths.temp,
     jobId = 'music_' + Date.now()
   } = options;
 
-  logger.info('Getting free background music', { prompt, genre, duration });
+  // Auto-detect mood if storyText provided
+  const detectedGenre = storyText ? detectMoodFromStory(storyText) : genre;
+  const genreConfig = GENRE_CONFIGS[detectedGenre] || GENRE_CONFIGS.cinematic;
 
-  // Determine search term from genre
-  const searchTerms = GENRE_MAPPINGS[genre] || GENRE_MAPPINGS.cinematic;
-  const searchTerm = searchTerms[Math.floor(Math.random() * searchTerms.length)];
+  logger.info('Generating background music', { 
+    genre: detectedGenre, 
+    duration,
+    description: genreConfig.description 
+  });
 
-  // Try Pixabay first (most reliable free source)
+  const outputPath = path.join(outputDir, `${jobId}_bgmusic.mp3`);
+  await fs.mkdir(outputDir, { recursive: true });
+
   try {
-    const result = await getPixabayMusic(searchTerm, duration, outputDir, jobId);
-    return result;
-  } catch (error) {
-    logger.warn('Pixabay failed, trying fallback', { error: error.message });
-  }
+    // Generate layered ambient music
+    await generateAmbientMusic(outputPath, duration, genreConfig);
+    
+    // Verify file was created
+    const stats = await fs.stat(outputPath);
+    
+    logger.info('Background music generated', { 
+      path: outputPath, 
+      genre: detectedGenre,
+      size: `${(stats.size / 1024).toFixed(1)}KB`
+    });
 
-  // Fallback: Use bundled royalty-free music if available
-  const bundledPath = path.join(config.paths.assets || './assets', 'music', `${genre}.mp3`);
-  try {
-    await fs.access(bundledPath);
-    logger.info('Using bundled music', { genre });
     return {
-      path: bundledPath,
+      path: outputPath,
       duration: duration,
-      source: 'bundled'
+      genre: detectedGenre,
+      description: genreConfig.description
     };
-  } catch {
-    // No bundled music available - generate a simple beat
-    logger.info('Generating synthetic beat', { genre, duration });
-    return await generateSyntheticBeat(genre, duration, outputDir, jobId);
+  } catch (error) {
+    logger.error('Failed to generate music', { error: error.message });
+    throw error;
   }
 };
 
 /**
- * Generate synthetic beat using FFmpeg
+ * Generate ambient music using FFmpeg audio synthesis
+ * Creates a layered drone with bass, pad, and subtle modulation
  */
-const generateSyntheticBeat = async (genre, duration, outputDir, jobId) => {
-  const { spawn } = await import('child_process');
-  
-  const outputPath = path.join(outputDir, `${jobId}_beat.mp3`);
-  await fs.mkdir(outputDir, { recursive: true });
-  
-  // Use simple sine wave tone (Windows compatible)
-  // Different frequencies for different moods
-  const frequencies = {
-    cinematic: 60,
-    electronic: 80,
-    ambient: 55,
-    hiphop: 50,
-    rock: 80,
-    pop: 70,
-    motivational: 65,
-    default: 60
-  };
-  
-  const freq = frequencies[genre] || frequencies.default;
+const generateAmbientMusic = async (outputPath, duration, config) => {
+  const { baseFreq, padFreq, tremolo, volume } = config;
   
   return new Promise((resolve, reject) => {
-    // Simple sine wave that works on Windows
-    const ffmpeg = spawn('ffmpeg', [
+    // Complex filter for layered ambient sound:
+    // 1. Low bass drone
+    // 2. Mid-range pad with slow tremolo
+    // 3. High subtle shimmer
+    // 4. Mix all layers with reverb-like effect
+    
+    const filterComplex = [
+      // Bass layer - low sine with slow vibrato
+      `sine=f=${baseFreq}:d=${duration}[bass]`,
+      `[bass]tremolo=f=0.1:d=0.3,lowpass=f=150,volume=0.5[bassout]`,
+      
+      // Pad layer - main melody tone with tremolo
+      `sine=f=${padFreq}:d=${duration}[pad]`,
+      `[pad]tremolo=f=${tremolo}:d=0.5,lowpass=f=2000,volume=0.4[padout]`,
+      
+      // Shimmer layer - high harmonics
+      `sine=f=${padFreq * 2}:d=${duration}[shimmer]`,
+      `[shimmer]tremolo=f=${tremolo * 0.5}:d=0.3,highpass=f=1000,lowpass=f=4000,volume=0.2[shimmerout]`,
+      
+      // Sub bass - very low foundation
+      `sine=f=${baseFreq / 2}:d=${duration}[sub]`,
+      `[sub]lowpass=f=80,volume=0.3[subout]`,
+      
+      // Mix all layers
+      `[bassout][padout][shimmerout][subout]amix=inputs=4:duration=longest[mixed]`,
+      
+      // Final processing - add warmth and fade
+      `[mixed]afade=t=in:st=0:d=2,afade=t=out:st=${duration - 3}:d=3,volume=${volume}[final]`
+    ].join(';');
+
+    const ffmpegArgs = [
       '-f', 'lavfi',
-      '-i', `sine=frequency=${freq}:duration=${duration}`,
-      '-af', 'volume=0.3,lowpass=f=200',
+      '-i', `anullsrc=channel_layout=stereo:sample_rate=44100`,
+      '-filter_complex', filterComplex,
+      '-map', '[final]',
+      '-t', String(duration),
       '-c:a', 'libmp3lame',
-      '-b:a', '128k',
+      '-b:a', '192k',
       '-y',
       outputPath
-    ]);
+    ];
+
+    const ffmpeg = spawn('ffmpeg', ffmpegArgs);
     
     let stderr = '';
     ffmpeg.stderr.on('data', (d) => { stderr += d.toString(); });
     
     ffmpeg.on('close', (code) => {
       if (code === 0) {
-        logger.info('Synthetic beat generated', { path: outputPath, genre, freq });
+        resolve();
+      } else {
+        logger.error('FFmpeg music generation failed', { code, stderr: stderr.slice(-500) });
+        reject(new Error(`FFmpeg failed with code ${code}`));
+      }
+    });
+    
+    ffmpeg.on('error', (err) => {
+      logger.error('FFmpeg spawn error', { error: err.message });
+      reject(err);
+    });
+  });
+};
+
+/**
+ * Get free background music (legacy function for compatibility)
+ * @deprecated Use generateBackgroundMusic instead
+ */
+export const getFreeBgMusic = async (prompt, options = {}) => {
+  return generateBackgroundMusic({
+    ...options,
+    storyText: prompt
+  });
+};
+
+/**
+ * Generate silent/minimal audio track as fallback
+ * @param {number} duration - Duration in seconds
+ * @param {string} outputDir - Output directory
+ * @param {string} jobId - Job identifier
+ */
+export const generateSilentTrack = async (duration, outputDir, jobId) => {
+  const outputPath = path.join(outputDir, `${jobId}_silent.mp3`);
+  await fs.mkdir(outputDir, { recursive: true });
+  
+  return new Promise((resolve, reject) => {
+    const ffmpeg = spawn('ffmpeg', [
+      '-f', 'lavfi',
+      '-i', `anullsrc=channel_layout=stereo:sample_rate=44100`,
+      '-t', String(duration),
+      '-c:a', 'libmp3lame',
+      '-b:a', '128k',
+      '-y',
+      outputPath
+    ]);
+    
+    ffmpeg.on('close', (code) => {
+      if (code === 0) {
         resolve({
           path: outputPath,
           duration: duration,
-          source: 'generated-beat'
+          source: 'silent'
         });
       } else {
-        logger.error('Failed to generate beat', { code, stderr: stderr.slice(-200) });
-        reject(new Error('Failed to generate synthetic beat'));
+        reject(new Error(`Failed to generate silent track`));
       }
     });
     
@@ -138,92 +310,10 @@ const generateSyntheticBeat = async (genre, duration, outputDir, jobId) => {
   });
 };
 
-/**
- * Get music from Pixabay
- */
-const getPixabayMusic = async (searchTerm, duration, outputDir, jobId) => {
-  logger.info('Searching Pixabay for music', { searchTerm });
-
-  // Pixabay API (they have a free tier)
-  // Note: This requires creating a free account at pixabay.com
-  const apiKey = process.env.PIXABAY_API_KEY || ''; // Optional
-
-  // Alternative: Scrape public audio (without API key)
-  const searchUrl = apiKey
-    ? `https://pixabay.com/api/v2/music/?key=${apiKey}&q=${encodeURIComponent(searchTerm)}&per_page=10`
-    : `https://pixabay.com/music/search/${encodeURIComponent(searchTerm)}/`;
-
-  // If no API key, we'll use sample URLs or bundled music
-  if (!apiKey) {
-    // Use sample cinematic music URLs (CC0/royalty-free)
-    const sampleUrls = {
-      cinematic: 'https://www.soundjay.com/misc/sounds/epic-cinematic-trailer-7.mp3',
-      electronic: 'https://www.soundjay.com/misc/sounds/electronic-technology-7.mp3',
-      ambient: 'https://www.soundjay.com/misc/sounds/ambient-loop-1.mp3'
-    };
-
-    const genre = Object.keys(sampleUrls).find(g => 
-      GENRE_MAPPINGS[g]?.includes(searchTerm)
-    ) || 'cinematic';
-
-    throw new Error('No free music API key. Set PIXABAY_API_KEY in .env');
-  }
-
-  const response = await axios.get(searchUrl, { timeout: 30000 });
-  
-  if (!response.data.hits || response.data.hits.length === 0) {
-    throw new Error('No music found on Pixabay');
-  }
-
-  // Pick a random track that matches duration preference
-  const tracks = response.data.hits.filter(t => t.duration >= duration * 0.5);
-  const track = tracks.length > 0 
-    ? tracks[Math.floor(Math.random() * tracks.length)]
-    : response.data.hits[0];
-
-  logger.info('Found track', { 
-    title: track.title || 'Unknown',
-    duration: track.duration 
-  });
-
-  // Download
-  const audioUrl = track.audio || track.url;
-  const audioResponse = await axios.get(audioUrl, {
-    responseType: 'arraybuffer',
-    timeout: 120000
-  });
-
-  const outputPath = path.join(outputDir, `${jobId}_bgmusic.mp3`);
-  await fs.mkdir(path.dirname(outputPath), { recursive: true });
-  await fs.writeFile(outputPath, Buffer.from(audioResponse.data));
-
-  return {
-    path: outputPath,
-    duration: track.duration || duration,
-    source: 'pixabay',
-    title: track.title
-  };
-};
-
-/**
- * Generate silent audio track with beats
- * (Fallback when no music sources work)
- */
-export const generateSilentTrack = async (duration, outputDir, jobId) => {
-  const ffmpegPath = (await import('ffmpeg-static')).default;
-  const { execSync } = await import('child_process');
-
-  const outputPath = path.join(outputDir, `${jobId}_silent.mp3`);
-  await fs.mkdir(path.dirname(outputPath), { recursive: true });
-
-  // Generate a simple tone-based beat pattern
-  const cmd = `"${ffmpegPath}" -f lavfi -i "sine=frequency=440:duration=${duration}" -af "tremolo=f=8:d=0.8" -y "${outputPath}"`;
-  
-  execSync(cmd, { stdio: 'pipe' });
-
-  return {
-    path: outputPath,
-    duration: duration,
-    source: 'generated'
-  };
+export default {
+  generateBackgroundMusic,
+  detectMoodFromStory,
+  getFreeBgMusic,
+  generateSilentTrack,
+  GENRE_CONFIGS
 };

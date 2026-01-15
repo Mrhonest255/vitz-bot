@@ -473,13 +473,15 @@ export const assembleImageVideo = async ({
   jobId,
   outputPath,
   aspectRatio = '9:16', // '9:16' for portrait, '16:9' for landscape
+  bgMusicPath = null, // Background music path
   onProgress = null,
 }) => {
   logger.info('Starting image video assembly', { 
     jobId, 
     imageCount: imagePaths.length,
     audioCount: audioPaths?.length || 0,
-    aspectRatio
+    aspectRatio,
+    hasBgMusic: !!bgMusicPath
   });
   
   const tempDir = path.join(config.paths.temp, jobId);
@@ -610,6 +612,35 @@ export const assembleImageVideo = async ({
     }
   }
   
+  // Add background music if provided
+  if (bgMusicPath) {
+    try {
+      if (onProgress) {
+        await onProgress({
+          stage: 'adding_music',
+          current: 1,
+          total: 1,
+          message: '🎵 Adding background music...',
+        });
+      }
+      
+      const musicOutput = path.join(tempDir, 'with_music.mp4');
+      await addBackgroundMusic(finalVideoPath, bgMusicPath, musicOutput, 0.12); // 12% volume
+      
+      // Cleanup previous file
+      try {
+        await fs.unlink(finalVideoPath);
+      } catch (e) {}
+      
+      finalVideoPath = musicOutput;
+      logger.info('Background music added successfully', { jobId });
+    } catch (musicError) {
+      logger.warn('Failed to add background music, continuing without it', { 
+        error: musicError.message 
+      });
+    }
+  }
+  
   // Move to final output
   await fs.mkdir(path.dirname(outputPath), { recursive: true });
   await fs.rename(finalVideoPath, outputPath);
@@ -632,7 +663,8 @@ export const assembleImageVideo = async ({
     jobId, 
     outputPath,
     clipCount: clipPaths.length,
-    hasSubtitles: finalVideoPath !== tempOutput
+    hasSubtitles: finalVideoPath !== tempOutput,
+    hasBgMusic: !!bgMusicPath
   });
   
   return outputPath;

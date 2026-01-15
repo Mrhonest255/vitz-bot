@@ -7,6 +7,7 @@ import { splitPromptIntoScenes } from '../prompt/splitterService.js';
 import { generateAllSceneImages } from '../gemini/imageService.js';
 import { generateAllVoiceovers } from '../gemini/ttsService.js';
 import { assembleImageVideo } from './imageVideoAssembler.js';
+import { generateBackgroundMusic, detectMoodFromStory } from '../music/freeMusicService.js';
 
 const logger = createModuleLogger('ImageVideoGenerator');
 
@@ -137,6 +138,56 @@ export const generateImageVideo = async ({
     }
     
     // ========================================
+    // STEP 3.5: Generate Background Music
+    // ========================================
+    let bgMusicPath = null;
+    try {
+      if (onProgress) {
+        await onProgress({
+          stage: 'generating_music',
+          current: 0,
+          total: 1,
+          message: '🎵 Generating background music...',
+        });
+      }
+      
+      // Calculate total video duration
+      const totalDuration = scenes.reduce((sum, scene) => {
+        return sum + (scene.duration || config.video.sceneDuration || 6);
+      }, 0);
+      
+      // Generate mood-appropriate background music
+      const musicResult = await generateBackgroundMusic({
+        duration: totalDuration + 5, // Add 5 seconds buffer
+        storyText: prompt,
+        outputDir: path.join(config.paths.temp, jobId),
+        jobId
+      });
+      
+      bgMusicPath = musicResult.path;
+      
+      logger.info('Background music generated', { 
+        jobId, 
+        genre: musicResult.genre,
+        duration: musicResult.duration
+      });
+      
+      if (onProgress) {
+        await onProgress({
+          stage: 'generating_music',
+          current: 1,
+          total: 1,
+          message: `🎵 Music ready (${musicResult.genre})`,
+        });
+      }
+    } catch (musicError) {
+      logger.warn('Background music generation failed, continuing without music', { 
+        jobId, 
+        error: musicError.message 
+      });
+    }
+    
+    // ========================================
     // STEP 4: Assemble final video
     // ========================================
     if (onProgress) {
@@ -157,6 +208,7 @@ export const generateImageVideo = async ({
       jobId,
       outputPath,
       aspectRatio, // Pass aspect ratio for 16:9 or 9:16
+      bgMusicPath, // Background music
       onProgress,
     });
     
